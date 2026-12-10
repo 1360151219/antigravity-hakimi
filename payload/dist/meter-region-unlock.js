@@ -17,7 +17,18 @@ const CPU_TYPE_ARM64 = 0x0100000c;
 const LC_SEGMENT_64 = 0x19;
 const LC_UUID = 0x1b;
 
-const TARGET_FUNC_SUFFIX = 'authclient.ValidateAndOnboardAccount';
+/**
+ * 地区解锁的目标函数后缀列表，按优先级排序。
+ * - v2.38.x 及以前：free-tier 检查内嵌在 authclient.ValidateAndOnboardAccount 中
+ * - v2.39.0+：free-tier 检查被拆到 authclient.checkFreeTierEligibility
+ *   （由 ValidateAndOnboardAccount 调用），旧函数变成轻量包装
+ * - 辅助函数 shouldProbeWorkspaceOverage 也有 free-tier 比较，但结构简单
+ */
+const REGION_UNLOCK_FUNC_SUFFIXES = [
+  'authclient.checkFreeTierEligibility',
+  'authclient.ValidateAndOnboardAccount',
+  'authclient.shouldProbeWorkspaceOverage',
+];
 
 /**
  * Parse Mach-O 64-bit ARM64 __TEXT,__text section and LC_UUID.
@@ -107,7 +118,8 @@ function findGoFunction(buf, textOff, targetSuffix = TARGET_FUNC_SUFFIX) {
 
 /**
  * Analyze a Windows PE32+ (x86-64 / arm64) language_server.exe for the
- * free-tier branch of authclient.ValidateAndOnboardAccount.
+ * free-tier branch in any of the known target functions.
+ * v2.39.0+ moved the check from ValidateAndOnboardAccount to checkFreeTierEligibility.
  * @param {Buffer} buf
  * @param {string} sha256
  */
@@ -131,7 +143,8 @@ function analyzePeRegionUnlockBuffer(buf, sha256) {
     };
   }
 
-  const goInfo = findPeGoFunctions(buf, pe, [TARGET_FUNC_SUFFIX]);
+  // Search ALL known target suffixes at once
+  const goInfo = findPeGoFunctions(buf, pe, REGION_UNLOCK_FUNC_SUFFIXES);
   if (!goInfo.foundPcln) {
     return {
       ok: false,
@@ -143,8 +156,43 @@ function analyzePeRegionUnlockBuffer(buf, sha256) {
       error: '找不到 Go .pclntab 符号表，二进制格式可能已变更',
     };
   }
-  const fn = goInfo.funcs[TARGET_FUNC_SUFFIX];
-  if (!fn) {
+
+  const textEnd = Math.min(buf.length, pe.text.rawPtr + pe.text.rawSize);
+
+  // Try each known target function in priority order
+  const errors = [];
+  for (const suffix of REGION_UNLOCK_FUNC_SUFFIXES) {
+    const fn = goInfo.funcs[suffix];
+    if (!fn) continue;
+
+    const fnStart = Math.max(pe.text.rawPtr, fn.fnStart);
+    const fnEnd = Math.min(textEnd, fn.fnEnd);
+    if (fnEnd <= fnStart + 24) {
+      errors.push(`在 ${fn.name} 中匹配失败: 函数体过短`);
+      continue;
+    }
+
+    const analyzed = analyzeX64RegionInRange(buf, fnStart, fnEnd, fn.name);
+    if (analyzed.ok) {
+      return {
+        ...analyzed,
+        format: 'PE32+',
+        arch: pe.arch,
+        imageBase: pe.imageBase,
+        sha256,
+      };
+    } else {
+      errors.push(`在 ${fn.name} 中匹配失败: ${analyzed.error || analyzed.code || analyzed.status}`);
+    }
+  }
+
+  // None of the known functions matched. List what we found vs what we expected.
+  const foundNames = Object.keys(goInfo.funcs).map((k) => goInfo.funcs[k].name).filter(Boolean);
+  const missing = REGION_UNLOCK_FUNC_SUFFIXES.filter((s) => !goInfo.funcs[s]);
+  let msg = '';
+  if (missing.length === REGION_UNLOCK_FUNC_SUFFIXES.length) {
+    msg = `函数表中找不到任何已知目标函数 (${REGION_UNLOCK_FUNC_SUFFIXES.join(' / ')})，新版可能已重命名或重构`;
+    if (foundNames.length > 0) msg += `；仅找到相关: ${foundNames.join(', ')}`;
     return {
       ok: false,
       status: 'symbol_missing',
@@ -152,32 +200,18 @@ function analyzePeRegionUnlockBuffer(buf, sha256) {
       format: 'PE32+',
       arch: pe.arch,
       sha256,
-      error: `函数表中找不到 ${TARGET_FUNC_SUFFIX}，新版可能已重命名或重构`,
+      error: msg,
     };
   }
 
-  const textEnd = Math.min(buf.length, pe.text.rawPtr + pe.text.rawSize);
-  const fnStart = Math.max(pe.text.rawPtr, fn.fnStart);
-  const fnEnd = Math.min(textEnd, fn.fnEnd);
-  if (fnEnd <= fnStart + 24) {
-    return {
-      ok: false,
-      status: 'pattern_missing',
-      code: 'FUNCTION_TOO_SMALL',
-      format: 'PE32+',
-      fnName: fn.name,
-      sha256,
-      error: `${fn.name} 函数体过短，无法安全匹配`,
-    };
-  }
-
-  const analyzed = analyzeX64RegionInRange(buf, fnStart, fnEnd, fn.name);
   return {
-    ...analyzed,
+    ok: false,
+    status: 'pattern_missing',
+    code: 'PATTERN_NOT_FOUND',
     format: 'PE32+',
     arch: pe.arch,
-    imageBase: pe.imageBase,
     sha256,
+    error: errors.join('；'),
   };
 }
 
@@ -220,8 +254,9 @@ function analyzeRegionUnlock(filePathOrBuf) {
     return { ok: false, status: 'unsupported', code: 'INVALID_MACHO', sha256, error: e.message };
   }
 
-  const fn = findGoFunction(buf, macho.textOff, TARGET_FUNC_SUFFIX);
-  if (!fn.foundPcln) {
+  // Search ALL known target suffixes in pclntab
+  const pclnRes = scanGopclntabBySuffix(buf, REGION_UNLOCK_FUNC_SUFFIXES, { minLC: 0x04, textOff: macho.textOff });
+  if (!pclnRes.foundPcln) {
     return {
       ok: false,
       status: 'pclntab_missing',
@@ -230,54 +265,61 @@ function analyzeRegionUnlock(filePathOrBuf) {
       error: '找不到 Go .gopclntab 符号表，二进制格式可能已变更',
     };
   }
-  if (!fn.name) {
-    return {
-      ok: false,
-      status: 'symbol_missing',
-      code: 'SYMBOL_NOT_FOUND',
-      sha256,
-      error: `函数表中找不到 ${TARGET_FUNC_SUFFIX}，新版可能已重命名或重构`,
-    };
+
+  // Try each known target function in priority order
+  const errors = [];
+  for (const suffix of REGION_UNLOCK_FUNC_SUFFIXES) {
+    const fn = pclnRes.funcs[suffix];
+    if (!fn) continue;
+
+    const fnStart = Math.max(macho.textOff, fn.fnStart);
+    const fnEnd = Math.min(buf.length, fn.fnEnd);
+    if (fnEnd <= fnStart + 24) {
+      errors.push(`在 ${fn.name} 中匹配失败: 函数体过短`);
+      continue;
+    }
+
+    const analyzed = analyzeArm64RegionInRange(buf, fnStart, fnEnd, fn.name);
+    if (analyzed.ok) {
+      return {
+        ok: true,
+        status: analyzed.status,
+        fnName: analyzed.fnName,
+        fnStart: analyzed.fnStart,
+        fnEnd: analyzed.fnEnd,
+        cmpOffset: analyzed.cmpOffset,
+        branchOffset: analyzed.branchOffset,
+        relOffsetInFn: analyzed.relOffsetInFn,
+        targetOffset: analyzed.targetOffset,
+        currentWord: analyzed.currentWord,
+        patchedWord: analyzed.patchedWord,
+        currentBytes: analyzed.currentBytes,
+        patchedBytes: analyzed.patchedBytes,
+        branchLength: analyzed.branchLength,
+        allowedTiersCount: analyzed.allowedTiersCount,
+        hasFreeTieConst: analyzed.hasFreeTieConst,
+        uuid: macho.uuid,
+        format: 'Mach-O',
+        sha256,
+      };
+    } else {
+      errors.push(`在 ${fn.name} 中匹配失败: ${analyzed.error || analyzed.code || analyzed.status}`);
+    }
   }
 
-  const fnStart = Math.max(macho.textOff, fn.fnStart);
-  const fnEnd = Math.min(buf.length, fn.fnEnd);
-  if (fnEnd <= fnStart + 24) {
-    return {
-      ok: false,
-      status: 'pattern_missing',
-      code: 'FUNCTION_TOO_SMALL',
-      fnName: fn.name,
-      sha256,
-      error: `${fn.name} 函数体过短，无法安全匹配`,
-    };
+  const foundNames = Object.keys(pclnRes.funcs).map((k) => pclnRes.funcs[k].name).filter(Boolean);
+  const missing = REGION_UNLOCK_FUNC_SUFFIXES.filter((s) => !pclnRes.funcs[s]);
+  if (missing.length === REGION_UNLOCK_FUNC_SUFFIXES.length) {
+    let msg = `函数表中找不到任何已知目标函数 (${REGION_UNLOCK_FUNC_SUFFIXES.join(' / ')})，新版可能已重命名或重构`;
+    if (foundNames.length > 0) msg += `；仅找到相关: ${foundNames.join(', ')}`;
+    return { ok: false, status: 'symbol_missing', code: 'SYMBOL_NOT_FOUND', sha256, error: msg };
   }
-
-  const analyzed = analyzeArm64RegionInRange(buf, fnStart, fnEnd, fn.name);
-  if (!analyzed.ok) {
-    return { ...analyzed, sha256 };
-  }
-
   return {
-    ok: true,
-    status: analyzed.status,
-    fnName: analyzed.fnName,
-    fnStart: analyzed.fnStart,
-    fnEnd: analyzed.fnEnd,
-    cmpOffset: analyzed.cmpOffset,
-    branchOffset: analyzed.branchOffset,
-    relOffsetInFn: analyzed.relOffsetInFn,
-    targetOffset: analyzed.targetOffset,
-    currentWord: analyzed.currentWord,
-    patchedWord: analyzed.patchedWord,
-    currentBytes: analyzed.currentBytes,
-    patchedBytes: analyzed.patchedBytes,
-    branchLength: analyzed.branchLength,
-    allowedTiersCount: analyzed.allowedTiersCount,
-    hasFreeTieConst: analyzed.hasFreeTieConst,
-    uuid: macho.uuid,
-    format: 'Mach-O',
+    ok: false,
+    status: 'pattern_missing',
+    code: 'PATTERN_NOT_FOUND',
     sha256,
+    error: errors.join('；'),
   };
 }
 

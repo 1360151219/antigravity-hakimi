@@ -179,9 +179,13 @@ function packHakimiAsar(rawOpts = {}) {
     const srcHeader = readAsarHeader(srcAsar).header;
     const srcCollected = collectAsarEntries(srcHeader);
     const srcExecutablePaths = new Set();
+    const srcUnpackedPaths = new Set();
     for (const [rel, node] of srcCollected.files.entries()) {
       if (node && node.executable) {
         srcExecutablePaths.add(rel);
+      }
+      if (node && node.unpacked) {
+        srcUnpackedPaths.add(rel);
       }
     }
 
@@ -334,6 +338,7 @@ function packHakimiAsar(rawOpts = {}) {
     // 4. Repack ASAR while preserving metadata without duplicating .unpacked
     builtinAsar.createPackageWithOptions(workDir, destAsar, {
       unpackDir: '**/chrome-devtools-mcp',
+      unpack: (relPosix) => srcUnpackedPaths.has(relPosix),
       skipUnpackedWrite: true,
       preserveExecutable: srcExecutablePaths,
     });
