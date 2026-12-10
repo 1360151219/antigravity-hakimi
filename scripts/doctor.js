@@ -363,6 +363,13 @@ function runDoctor(options = {}) {
           const reg = regionUnlock.analyzeRegionUnlock(hakimiLs, { quiet: true });
           if (reg.status === 'patched') {
             push('hakimi_region_unlock', 'OK', '账号地区解锁补丁', `已生效 (PE32+ x86-64 ValidateAndOnboardAccount)`);
+          } else if (reg.code === 'PATTERN_NOT_FOUND') {
+            push(
+              'hakimi_region_unlock',
+              'WARN',
+              '账号地区解锁补丁',
+              `当前 language_server 特征未匹配，已保留官方二进制逻辑: ${reg.error || reg.status}`
+            );
           } else {
             push('hakimi_region_unlock', 'FAIL', '账号地区解锁补丁', `未处于已解锁状态: ${reg.status} (${reg.error || ''})`);
           }

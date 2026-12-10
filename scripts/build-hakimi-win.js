@@ -616,6 +616,10 @@ function buildHakimiWin(rawOpts = {}) {
       if (!regionUnlockRes.ok) {
         if (regionUnlockRes.code === 'INVALID_PE' || regionUnlockRes.status === 'unsupported') {
           log(`    ⚠️  跳过地区解锁（非受支持 PE）: ${regionUnlockRes.error}`);
+        } else if (regionUnlockRes.code === 'PATTERN_NOT_FOUND') {
+          // New upstream language_server builds can move or remove this check.
+          // Keep the official-derived copy usable without guessing a patch offset.
+          log(`    ⚠️  当前版本未匹配地区解锁特征，保留原始 language_server.exe 并继续构建: ${regionUnlockRes.error}`);
         } else {
           throw new Error(`language_server.exe 地区解锁补丁未匹配: ${regionUnlockRes.error || regionUnlockRes.status}`);
         }
