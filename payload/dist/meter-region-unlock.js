@@ -324,7 +324,9 @@ function analyzeRegionUnlock(filePathOrBuf) {
 }
 
 /**
- * Apply unconditional branch patch at ineligibleTiers free-tier check in language_server.
+ * Apply the free-tier gate patch in language_server (direction-aware:
+ * skip the check on <= v2.39 ineligibleTiers, or jump to the nil return on v2.43.1+
+ * checkFreeTierEligibility).
  * Refuses official Antigravity.app paths.
  * @param {string} targetPath
  */

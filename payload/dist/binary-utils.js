@@ -466,9 +466,79 @@ function branchTargetReaches(buf, fromTarget, loopTop, fnStart, fnEnd, maxHops =
   return cur === loopTop;
 }
 
+function isX64NilReturnTarget(buf, target, fnStart, fnEnd) {
+  let cur = target;
+  for (let hop = 0; hop < 4; hop++) {
+    if (cur < fnStart || cur >= fnEnd) return false;
+    if (buf[cur] === 0xeb && cur + 2 <= fnEnd) {
+      cur = cur + 2 + buf.readInt8(cur + 1);
+      continue;
+    }
+    if (buf[cur] === 0xe9 && cur + 5 <= fnEnd) {
+      cur = cur + 5 + buf.readInt32LE(cur + 1);
+      continue;
+    }
+    if ((buf[cur] === 0x48 || buf[cur] === 0x49) && buf[cur + 1] >= 0xb8 && buf[cur + 1] <= 0xbf) {
+      let a = cur + 10;
+      while (a < fnEnd && buf[a] === 0x90) a++;
+      if (a + 2 <= fnEnd && buf[a] === 0xeb) {
+        cur = a + 2 + buf.readInt8(a + 1);
+        continue;
+      }
+      if (a + 5 <= fnEnd && buf[a] === 0xe9) {
+        cur = a + 5 + buf.readInt32LE(a + 1);
+        continue;
+      }
+      return false;
+    }
+    break;
+  }
+  if (cur < fnStart || cur + 2 > fnEnd) return false;
+  let o = cur;
+  if (buf[o] === 0x48 && o + 2 < fnEnd) o++;
+  const isXorEax = (buf[o] === 0x31 || buf[o] === 0x33) && buf[o + 1] === 0xc0;
+  const isMovEaxZero = buf[o] === 0xb8 && o + 5 <= fnEnd && buf.readUInt32LE(o + 1) === 0;
+  if (!isXorEax && !isMovEaxZero) return false;
+  let p = o + (isMovEaxZero ? 5 : 2);
+  for (let i = 0; i < 8 && p + i < fnEnd; i++) {
+    const b = buf[p + i];
+    if (b === 0xc3) return true;
+    if (b === 0x90 || b === 0xc9 || b === 0x5d) continue;
+    return false;
+  }
+  return false;
+}
+
+function encodeX64UnconditionalJump(off, len, target) {
+  if (len === 2) {
+    const rel8 = target - (off + 2);
+    if (rel8 < -128 || rel8 > 127) return null;
+    const out = Buffer.alloc(2);
+    out[0] = 0xeb;
+    out.writeInt8(rel8, 1);
+    return out;
+  }
+  if (len === 6) {
+    const rel32 = target - (off + 6);
+    if (rel32 < -0x80000000 || rel32 > 0x7fffffff) return null;
+    const out = Buffer.alloc(6);
+    out[0] = 0x90;
+    out[1] = 0xe9;
+    out.writeInt32LE(rel32, 2);
+    return out;
+  }
+  return null;
+}
+
 /**
- * Shared adaptive x86-64 instruction-pattern analyzer for authclient.ValidateAndOnboardAccount.
+ * Shared adaptive x86-64 instruction-pattern analyzer for authclient free-tier gates.
  * Works on both Linux ELF64 and Windows PE32+ Go binaries (identical Go amd64 codegen).
+ *
+ * Handles two polarities of the same loop shape:
+ *  - deny-on-match (ValidateAndOnboardAccount <= v2.39): finding "free-tier" leads to the
+ *    restricted path, so patch the length branch to jump past the compare (loop header).
+ *  - allow-on-match (checkFreeTierEligibility v2.43.1+): finding "free-tier" returns nil,
+ *    so patch the length branch to jump to that nil return instead.
  */
 function analyzeX64RegionInRange(buf, fnStart, fnEnd, fnName) {
   const hasFreeTieConst = buf.indexOf(FREE_TIE_BYTES, fnStart) >= fnStart && buf.indexOf(FREE_TIE_BYTES, fnStart) < fnEnd;
@@ -546,10 +616,21 @@ function analyzeX64RegionInRange(buf, fnStart, fnEnd, fnName) {
 
     const isBreakOnly =
       immediateBreakTarget !== null && loopExits.some((e) => e.dest === immediateBreakTarget);
-    const hasMatchBody =
-      !isBreakOnly &&
-      branchTargetReaches(buf, br.target, loopTop, fnStart, fnEnd) &&
-      loopExits.some((e) => e.dest > tailEnd + 0x10);
+    const loopExitHasBody = loopExits.some((e) => e.dest > tailEnd + 0x10);
+    const matchSuccessTarget = immediateBreakTarget !== null ? immediateBreakTarget : tailEnd;
+    const matchIsNilReturn = isX64NilReturnTarget(buf, matchSuccessTarget, fnStart, fnEnd);
+    const continueReachesLoop = branchTargetReaches(buf, br.target, loopTop, fnStart, fnEnd);
+
+    let gateKind = null;
+    if (!isBreakOnly && loopExitHasBody) {
+      if (matchIsNilReturn) {
+        if (br.state === 'unpatched' && continueReachesLoop) gateKind = 'allow_on_match';
+        else if (br.state === 'patched' && br.target === matchSuccessTarget) gateKind = 'allow_on_match';
+        else if (br.state === 'patched' && continueReachesLoop) gateKind = 'allow_on_match_wrong_direction';
+      } else if (continueReachesLoop) {
+        gateKind = 'deny_on_match';
+      }
+    }
 
     seenJOff.add(jOff);
     candidates.push({
@@ -561,38 +642,68 @@ function analyzeX64RegionInRange(buf, fnStart, fnEnd, fnName) {
       patched: br.patched,
       loopTop,
       tailEnd,
-      hasMatchBody,
+      matchSuccessTarget,
+      matchIsNilReturn,
+      gateKind,
       isBreakOnly,
     });
   }
 
-  const ineligible = candidates.filter((c) => c.hasMatchBody);
-  const allowed = candidates.filter((c) => c.isBreakOnly && !c.hasMatchBody);
+  const targetGates = candidates.filter((c) => c.gateKind !== null);
+  const allowed = candidates.filter((c) => c.isBreakOnly && c.gateKind === null);
 
-  if (ineligible.length === 0) {
+  if (targetGates.length === 0) {
     return { ok: false, status: 'pattern_missing', code: 'PATTERN_NOT_FOUND', fnName, hasFreeTieConst, allowedTiersCount: allowed.length, error: '未找到 x86-64 free-tier 地区限制分支' };
   }
-  if (ineligible.length > 1) {
-    return { ok: false, status: 'ambiguous', code: 'AMBIGUOUS_MATCH', fnName, error: `在 ValidateAndOnboardAccount 中命中 ${ineligible.length} 处 x86-64 候选分支` };
+  if (targetGates.length > 1) {
+    return { ok: false, status: 'ambiguous', code: 'AMBIGUOUS_MATCH', fnName, error: `在 ValidateAndOnboardAccount 中命中 ${targetGates.length} 处 x86-64 候选分支` };
   }
   if (allowed.some((c) => c.state !== 'unpatched')) {
     return { ok: false, status: 'corrupted_allowed_tiers', code: 'ALLOWED_TIERS_MODIFIED', fnName, error: '检测到 allowedTiers 循环被意外修改' };
   }
 
-  const hit = ineligible[0];
+  const hit = targetGates[0];
+  const isAllowGate = hit.gateKind !== 'deny_on_match';
+  let status = hit.state;
+  let patchedBytes = hit.patched;
+  let targetOffset = hit.target;
+
+  if (isAllowGate) {
+    if (hit.gateKind === 'allow_on_match' && hit.state === 'patched') {
+      patchedBytes = hit.patched;
+      targetOffset = hit.matchSuccessTarget;
+    } else {
+      const encoded = encodeX64UnconditionalJump(hit.jOff, hit.jLen, hit.matchSuccessTarget);
+      if (!encoded) {
+        return {
+          ok: false,
+          status: 'out_of_range',
+          code: 'BRANCH_OUT_OF_RANGE',
+          fnName,
+          error: '地区解锁跳转分支距离超出 x86-64 跳转范围',
+        };
+      }
+      patchedBytes = encoded;
+      targetOffset = hit.matchSuccessTarget;
+      status = 'unpatched';
+    }
+  }
+
   return {
     ok: true,
     arch: 'x86-64',
-    status: hit.state,
+    status,
     fnName,
     fnStart,
     fnEnd,
     cmpOffset: hit.p,
     branchOffset: hit.jOff,
     branchLength: hit.jLen,
-    targetOffset: hit.target,
+    targetOffset,
     currentBytes: Buffer.from(buf.subarray(hit.jOff, hit.jOff + hit.jLen)),
-    patchedBytes: hit.patched,
+    patchedBytes,
+    gateKind: hit.gateKind,
+    wrongDirection: hit.gateKind === 'allow_on_match_wrong_direction',
     allowedTiersCount: allowed.length,
     hasFreeTieConst,
   };

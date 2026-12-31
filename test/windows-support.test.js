@@ -61,13 +61,7 @@ function createSyntheticExeBuffer({ runAsNode = 1, integrity = 0, onlyAsar = 0 }
   return Buffer.concat([prefix, sentinel, header, flags, Buffer.from('TRAILER')]);
 }
 
-/**
- * Minimal synthetic Windows PE32+ x86-64 language_server.exe containing
- * authclient.ValidateAndOnboardAccount with allowedTiers (BREAK_ONLY) and
- * ineligibleTiers (HAS_MATCH_BODY) loops, plus a Go .pclntab in .rdata.
- */
-function buildSyntheticPeLanguageServer() {
-  const buf = Buffer.alloc(0x8000, 0);
+function initSyntheticPeImage(buf) {
   const textOff = 0x1000;
   const rdataOff = 0x2000;
 
@@ -94,6 +88,44 @@ function buildSyntheticPeLanguageServer() {
   };
   writeSection(0, '.text', 0x1000, 0x1000, 0x1000, textOff, 0x60000020);
   writeSection(1, '.rdata', 0x2000, 0x2000, 0x2000, rdataOff, 0x40000040);
+
+  return { textOff, rdataOff };
+}
+
+function writeSyntheticPePclntab(buf, pclnOff, funcs, sentinelEndOff) {
+  const fnNameOff = 0x100;
+  const ftOff = 0x600;
+  Buffer.from([0xf1, 0xff, 0xff, 0xff, 0x00, 0x00, 0x01, 0x08]).copy(buf, pclnOff);
+  buf.writeBigUInt64LE(BigInt(funcs.length), pclnOff + 8);
+  buf.writeBigUInt64LE(0n, pclnOff + 24);
+  buf.writeBigUInt64LE(BigInt(fnNameOff), pclnOff + 32);
+  buf.writeBigUInt64LE(BigInt(ftOff), pclnOff + 64);
+
+  const fnStart = pclnOff + fnNameOff;
+  const ft = pclnOff + ftOff;
+  const recBase = (funcs.length + 1) * 8 + 16;
+  let nc = 0;
+  for (let i = 0; i < funcs.length; i++) {
+    const nb = Buffer.from(`${funcs[i].name}\0`, 'utf8');
+    nb.copy(buf, fnStart + nc);
+    const fo = recBase + i * 8;
+    buf.writeUInt32LE(funcs[i].eo, ft + i * 8);
+    buf.writeUInt32LE(fo, ft + i * 8 + 4);
+    buf.writeUInt32LE(funcs[i].eo, ft + fo);
+    buf.writeInt32LE(nc, ft + fo + 4);
+    nc += nb.length;
+  }
+  buf.writeUInt32LE(sentinelEndOff, ft + funcs.length * 8);
+}
+
+/**
+ * Minimal synthetic Windows PE32+ x86-64 language_server.exe containing
+ * authclient.ValidateAndOnboardAccount with allowedTiers (BREAK_ONLY) and
+ * ineligibleTiers (HAS_MATCH_BODY) loops, plus a Go .pclntab in .rdata.
+ */
+function buildSyntheticPeLanguageServer() {
+  const buf = Buffer.alloc(0x8000, 0);
+  const { textOff, rdataOff } = initSyntheticPeImage(buf);
 
   // fn1: canary @ entryOff 0x040
   const canaryEntry = 0x040;
@@ -136,37 +168,76 @@ function buildSyntheticPeLanguageServer() {
   buf[inelBranchOff + 36] = 0x4d; buf[inelBranchOff + 37] = 0x85; buf[inelBranchOff + 38] = 0xe4;
 
   // .pclntab at .rdata + 0x800 (textStart=0 like real Windows Go builds)
-  const pclnOff = rdataOff + 0x800;
-  const fnNameOff = 0x100;
-  const ftOff = 0x600;
-  const funcs = [
-    { eo: 0x000, name: 'internal/abi.(*RegArgs).Dump' },
-    { eo: canaryEntry, name: 'google3/third_party/jetski/language_server/auth_client/authclient.canaryFn' },
-    { eo: regEntry, name: 'google3/third_party/jetski/language_server/auth_client/authclient.ValidateAndOnboardAccount' },
-  ];
-  Buffer.from([0xf1, 0xff, 0xff, 0xff, 0x00, 0x00, 0x01, 0x08]).copy(buf, pclnOff);
-  buf.writeBigUInt64LE(BigInt(funcs.length), pclnOff + 8);
-  buf.writeBigUInt64LE(0n, pclnOff + 24);
-  buf.writeBigUInt64LE(BigInt(fnNameOff), pclnOff + 32);
-  buf.writeBigUInt64LE(BigInt(ftOff), pclnOff + 64);
-
-  const fnStart = pclnOff + fnNameOff;
-  const ft = pclnOff + ftOff;
-  const recBase = (funcs.length + 1) * 8 + 16;
-  let nc = 0;
-  for (let i = 0; i < funcs.length; i++) {
-    const nb = Buffer.from(`${funcs[i].name}\0`, 'utf8');
-    nb.copy(buf, fnStart + nc);
-    const fo = recBase + i * 8;
-    buf.writeUInt32LE(funcs[i].eo, ft + i * 8);
-    buf.writeUInt32LE(fo, ft + i * 8 + 4);
-    buf.writeUInt32LE(funcs[i].eo, ft + fo);
-    buf.writeInt32LE(nc, ft + fo + 4);
-    nc += nb.length;
-  }
-  buf.writeUInt32LE(0x980, ft + funcs.length * 8);
+  writeSyntheticPePclntab(
+    buf,
+    rdataOff + 0x800,
+    [
+      { eo: 0x000, name: 'internal/abi.(*RegArgs).Dump' },
+      { eo: canaryEntry, name: 'google3/third_party/jetski/language_server/auth_client/authclient.canaryFn' },
+      { eo: regEntry, name: 'google3/third_party/jetski/language_server/auth_client/authclient.ValidateAndOnboardAccount' },
+    ],
+    0x980
+  );
 
   return { buf, inelBranchOff, regStart };
+}
+
+/**
+ * Synthetic v2.43.1 x64 layout: checkFreeTierEligibility returns nil when a tier
+ * equals "free-tier" (allow-on-match), and falls through to the error path when
+ * not found. The length branch goes through a movabs+jmp loop-continue trampoline.
+ */
+function buildSyntheticPeEligibilityServer() {
+  const buf = Buffer.alloc(0x8000, 0);
+  const { textOff, rdataOff } = initSyntheticPeImage(buf);
+
+  const canaryEntry = 0x040;
+  Buffer.from('4883ec1031c04883c410c3', 'hex').copy(buf, textOff + canaryEntry);
+
+  const entry = 0x100;
+  const fnStart = textOff + entry;
+
+  const loopTop = fnStart + 0x00;
+  const exitDest = fnStart + 0x70;
+  Buffer.from('48ffc7', 'hex').copy(buf, loopTop); // inc rdi
+  buf[loopTop + 3] = 0x7e; // jle exitDest (not-found / error path)
+  buf.writeInt8(exitDest - (loopTop + 5), loopTop + 4);
+
+  const cmpOff = fnStart + 0x20;
+  const branchOff = cmpOff + 4;
+  const tramp = fnStart + 0x58;
+  Buffer.from('4983f809', 'hex').copy(buf, cmpOff); // cmp r8, 9
+  buf[branchOff] = 0x75; // jne trampoline -> loopTop
+  buf.writeInt8(tramp - (branchOff + 2), branchOff + 1);
+
+  Buffer.from('49b8667265652d746965', 'hex').copy(buf, fnStart + 0x28); // movabs r8, "free-tie"
+  Buffer.from('4180790872', 'hex').copy(buf, fnStart + 0x32); // cmp byte [r9+8], 'r'
+  buf[fnStart + 0x37] = 0x75; // jne loopTop
+  buf.writeInt8(loopTop - (fnStart + 0x39), fnStart + 0x38);
+
+  const nilReturn = fnStart + 0x48;
+  buf[fnStart + 0x39] = 0xeb; // match success -> return nil
+  buf.writeInt8(nilReturn - (fnStart + 0x3b), fnStart + 0x3a);
+  Buffer.from('31c0c9c3', 'hex').copy(buf, nilReturn); // xor eax,eax; leave; ret
+
+  Buffer.from('49b8667265652d746965', 'hex').copy(buf, tramp);
+  buf[tramp + 10] = 0xeb;
+  buf.writeInt8(loopTop - (tramp + 12), tramp + 11);
+
+  Buffer.from('b801000000c3', 'hex').copy(buf, exitDest);
+
+  writeSyntheticPePclntab(
+    buf,
+    rdataOff + 0x800,
+    [
+      { eo: 0x000, name: 'internal/abi.(*RegArgs).Dump' },
+      { eo: canaryEntry, name: 'google3/third_party/jetski/language_server/auth_client/authclient.canaryFn' },
+      { eo: entry, name: 'google3/third_party/jetski/language_server/auth_client/authclient.checkFreeTierEligibility' },
+    ],
+    0x980
+  );
+
+  return { buf, branchOff, tramp, nilReturn };
 }
 
 function createSyntheticWindowsApp(appDir, { version = '2.35.1', integrityFuse = 0 } = {}) {
@@ -337,6 +408,59 @@ test('Windows PE32+ language_server analyzes and patches the free-tier branch', 
 
     const again = regionUnlock.applyRegionUnlock(target);
     assert.equal(again.alreadyPatched, true);
+  });
+});
+
+test('Windows PE32+ v2.43.1 allow-on-match gate jumps to nil return and heals wrong-direction patch', () => {
+  const fixture = buildSyntheticPeEligibilityServer();
+  const analysis = regionUnlock.analyzeRegionUnlock(fixture.buf);
+  assert.equal(analysis.ok, true, JSON.stringify(analysis));
+  assert.equal(analysis.status, 'unpatched');
+  assert.equal(analysis.gateKind, 'allow_on_match');
+  assert.equal(analysis.branchOffset, fixture.branchOff);
+  assert.equal(analysis.targetOffset, fixture.nilReturn);
+  assert.equal(analysis.patchedBytes.toString('hex'), 'eb22');
+  assert.equal(analysis.currentBytes.toString('hex'), '7532');
+
+  withTempDir('hakimi-pe-eligibility-', (dir) => {
+    const target = path.join(dir, 'language_server.exe');
+    fs.writeFileSync(target, fixture.buf);
+
+    const applied = regionUnlock.applyRegionUnlock(target);
+    assert.equal(applied.ok, true, JSON.stringify(applied));
+    assert.equal(applied.status, 'patched');
+    const bytes = fs.readFileSync(target);
+    assert.equal(bytes.subarray(fixture.branchOff, fixture.branchOff + 2).toString('hex'), 'eb22');
+
+    const verify = regionUnlock.analyzeRegionUnlock(target);
+    assert.equal(verify.ok, true);
+    assert.equal(verify.status, 'patched');
+    assert.equal(verify.gateKind, 'allow_on_match');
+
+    const again = regionUnlock.applyRegionUnlock(target);
+    assert.equal(again.alreadyPatched, true);
+  });
+
+  // Legacy wrong-direction patch (jmp back to loop header -> never matches) is detected and re-patched.
+  const wrong = Buffer.from(fixture.buf);
+  wrong[fixture.branchOff] = 0xeb;
+  wrong.writeInt8(fixture.tramp - (fixture.branchOff + 2), fixture.branchOff + 1);
+  const wrongAnalysis = regionUnlock.analyzeRegionUnlock(wrong);
+  assert.equal(wrongAnalysis.ok, true, JSON.stringify(wrongAnalysis));
+  assert.equal(wrongAnalysis.status, 'unpatched');
+  assert.equal(wrongAnalysis.wrongDirection, true);
+  assert.equal(wrongAnalysis.patchedBytes.toString('hex'), 'eb22');
+
+  withTempDir('hakimi-pe-eligibility-wrong-', (dir) => {
+    const target = path.join(dir, 'language_server.exe');
+    fs.writeFileSync(target, wrong);
+    const healed = regionUnlock.applyRegionUnlock(target);
+    assert.equal(healed.ok, true, JSON.stringify(healed));
+    assert.equal(healed.status, 'patched');
+    const verify = regionUnlock.analyzeRegionUnlock(target);
+    assert.equal(verify.ok, true);
+    assert.equal(verify.status, 'patched');
+    assert.equal(verify.gateKind, 'allow_on_match');
   });
 });
 
