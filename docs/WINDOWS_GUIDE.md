@@ -23,7 +23,6 @@
 在 **外部独立 PowerShell 终端**（不要在正在运行的哈基米内嵌终端中覆盖自身）执行：
 
 ```powershell
-cd C:\work\github\antigravity-hakimi
 .\build-hakimi.ps1
 ```
 
@@ -139,7 +138,7 @@ npm run accounts -- remove your_email@gmail.com
 > [!NOTE]
 > 你也可以随时在外部终端拉取最新代码并手动重建：
 > ```powershell
-> cd C:\work\github\antigravity-hakimi
+> cd X:\workspace\antigravity-hakimi
 > git pull
 > .\build-hakimi.ps1
 > ```
