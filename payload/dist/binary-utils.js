@@ -412,6 +412,61 @@ function decodeX64JneOrJmp(buf, off, fnEnd) {
 }
 
 /**
+ * Match the 9th-byte check of the "free-tier" literal:
+ *   cmp byte ptr [rX + 8], 0x72
+ * Go's amd64 backend emits this as `80 7X 08 72` (low registers) or with a
+ * REX prefix `41 80 7X 08 72` (r8-r15), and uses a SIB byte for rsp/r12.
+ * @returns {number} offset right after the instruction, or -1 when no match
+ */
+function matchCmpByteDisp8Imm72(buf, q, fnEnd) {
+  let o = q;
+  if (o < fnEnd && buf[o] >= 0x40 && buf[o] <= 0x4f) o++;
+  if (o + 4 > fnEnd || buf[o] !== 0x80) return -1;
+  const modrm = buf[o + 1];
+  if ((modrm & 0xf8) !== 0x78) return -1; // mod=01 (disp8), reg=111 (/7 cmp)
+  const rm = modrm & 0x07;
+  if (rm === 0x04) {
+    // SIB form: 80 7c <sib> 08 72
+    if (o + 5 > fnEnd || buf[o + 3] !== 0x08 || buf[o + 4] !== 0x72) return -1;
+    return o + 5;
+  }
+  if (buf[o + 2] !== 0x08 || buf[o + 3] !== 0x72) return -1;
+  return o + 4;
+}
+
+/**
+ * Determine whether a branch target eventually reaches `loopTop`.
+ * Go often routes the "tier != free-tier" exit through a trampoline that first
+ * re-materializes the constant (movabs rX, imm64) and then jumps back to the
+ * loop header, so a direct target comparison against loopTop is not enough.
+ */
+function branchTargetReaches(buf, fromTarget, loopTop, fnStart, fnEnd, maxHops = 3) {
+  let cur = fromTarget;
+  for (let i = 0; i <= maxHops; i++) {
+    if (cur === loopTop) return true;
+    if (cur < fnStart || cur >= fnEnd) return false;
+    let next = null;
+    if (buf[cur] === 0xeb) {
+      next = cur + 2 + buf.readInt8(cur + 1);
+    } else if (buf[cur] === 0xe9 && cur + 5 <= fnEnd) {
+      next = cur + 5 + buf.readInt32LE(cur + 1);
+    } else if ((buf[cur] === 0x48 || buf[cur] === 0x49) && buf[cur + 1] >= 0xb8 && buf[cur + 1] <= 0xbf) {
+      // movabs rX, imm64 followed by (optional nops and) an unconditional jump
+      let a = cur + 10;
+      while (a < fnEnd && buf[a] === 0x90) a++;
+      if (a + 2 <= fnEnd && buf[a] === 0xeb) {
+        next = a + 2 + buf.readInt8(a + 1);
+      } else if (a + 5 <= fnEnd && buf[a] === 0xe9) {
+        next = a + 5 + buf.readInt32LE(a + 1);
+      }
+    }
+    if (next === null) return false;
+    cur = next;
+  }
+  return cur === loopTop;
+}
+
+/**
  * Shared adaptive x86-64 instruction-pattern analyzer for authclient.ValidateAndOnboardAccount.
  * Works on both Linux ELF64 and Windows PE32+ Go binaries (identical Go amd64 codegen).
  */
@@ -448,12 +503,7 @@ function analyzeX64RegionInRange(buf, fnStart, fnEnd, fnName) {
     let loopTop = null;
     const tailScanEnd = Math.min(fnEnd - 6, freeIdx + 0x30);
     for (let q = freeIdx + 8; q < tailScanEnd; q++) {
-      let nextQ = -1;
-      if (buf[q] === 0x80 && (buf[q + 1] & 0xf8) === 0x78 && buf[q + 2] === 0x08 && buf[q + 3] === 0x72) {
-        nextQ = q + 4;
-      } else if (buf[q] === 0x80 && buf[q + 1] === 0x7c && buf[q + 3] === 0x08 && buf[q + 4] === 0x72) {
-        nextQ = q + 5;
-      }
+      const nextQ = matchCmpByteDisp8Imm72(buf, q, fnEnd);
       if (nextQ < 0 || nextQ + 2 > fnEnd) continue;
       let tTarget = null;
       let tEnd = null;
@@ -498,7 +548,7 @@ function analyzeX64RegionInRange(buf, fnStart, fnEnd, fnName) {
       immediateBreakTarget !== null && loopExits.some((e) => e.dest === immediateBreakTarget);
     const hasMatchBody =
       !isBreakOnly &&
-      br.target === loopTop &&
+      branchTargetReaches(buf, br.target, loopTop, fnStart, fnEnd) &&
       loopExits.some((e) => e.dest > tailEnd + 0x10);
 
     seenJOff.add(jOff);
